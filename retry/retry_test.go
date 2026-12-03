@@ -224,6 +224,76 @@ func TestDoReplaysBody(t *testing.T) {
 	}
 }
 
+func TestDoReplaysBodyViaGetBody(t *testing.T) {
+	var calls int32
+	var getBodyCalls int32
+	bodies := make([]string, 0, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL,
+		io.NopCloser(strings.NewReader("streamed payload")))
+	// A non-buffering caller provides GetBody so each attempt reopens the source.
+	req.GetBody = func() (io.ReadCloser, error) {
+		atomic.AddInt32(&getBodyCalls, 1)
+		return io.NopCloser(strings.NewReader("streamed payload")), nil
+	}
+
+	resp, err := Do(context.Background(), srv.Client(), req,
+		append(fastConfig(), WithMaxAttempts(3), WithRetryMethods("POST"))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp != nil {
+		defer resp.Body.Close() //nolint:errcheck // test
+	}
+	if len(bodies) != 2 || bodies[0] != "streamed payload" || bodies[1] != "streamed payload" {
+		t.Fatalf("bodies=%v", bodies)
+	}
+	if got := atomic.LoadInt32(&getBodyCalls); got != 1 {
+		t.Fatalf("GetBody calls=%d, want 1 (only for the retry)", got)
+	}
+}
+
+func TestDoBuffersBodyWithoutGetBody(t *testing.T) {
+	var calls int32
+	bodies := make([]string, 0, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL,
+		io.NopCloser(strings.NewReader("opaque reader")))
+	req.GetBody = nil
+
+	resp, err := Do(context.Background(), srv.Client(), req,
+		append(fastConfig(), WithMaxAttempts(3), WithRetryMethods("POST"))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp != nil {
+		defer resp.Body.Close() //nolint:errcheck // test
+	}
+	if len(bodies) != 2 || bodies[0] != "opaque reader" || bodies[1] != "opaque reader" {
+		t.Fatalf("bodies=%v", bodies)
+	}
+}
+
 func TestDoNonRetryableStatusReturned(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)

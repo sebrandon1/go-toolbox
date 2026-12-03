@@ -158,8 +158,10 @@ func DefaultRetryMethods() map[string]bool {
 
 // Do executes req with retries.
 //
-// The request body is buffered once and replayed on every attempt. Retries
-// happen for eligible methods on transport errors and retryable statuses.
+// When req.GetBody is set (http.NewRequest sets it for in-memory bodies, and
+// callers can set it for streamed files), the body is reopened for each attempt
+// without being buffered. Otherwise the body is buffered once and replayed.
+// Retries happen for eligible methods on transport errors and retryable statuses.
 // A Retry-After header, when present, takes precedence over local backoff and
 // is capped at MaxDelay. When attempts are exhausted the last response is
 // converted to a typed error via httpx.CheckStatus.
@@ -200,7 +202,7 @@ func Do(ctx context.Context, client *http.Client, req *http.Request, opts ...HTT
 		cfg.RetryTransport = func(error) bool { return true }
 	}
 
-	body, err := bufferBody(req)
+	replay, err := bodyReplayer(req)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +231,9 @@ func Do(ctx context.Context, client *http.Client, req *http.Request, opts ...HTT
 			}
 		}
 
-		replayBody(req, body)
+		if err := replay(); err != nil {
+			return nil, err
+		}
 
 		resp, doErr := client.Do(req) //nolint:gosec // the request URL is supplied by the caller by design
 		if doErr != nil {
@@ -285,27 +289,43 @@ func statusError(status int, body string, retryAfter time.Duration) error {
 	return &httpx.HTTPError{StatusCode: status, Body: body}
 }
 
-func replayBody(req *http.Request, body []byte) {
-	if body == nil {
-		return
-	}
-	req.Body = io.NopCloser(bytes.NewReader(body))
-	req.ContentLength = int64(len(body))
-	req.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(body)), nil
-	}
-}
-
-func bufferBody(req *http.Request) ([]byte, error) {
+// bodyReplayer returns a function that prepares req.Body before each attempt.
+// A request that already has GetBody is replayed by reopening it, so streamed
+// bodies are never held in memory. Requests without GetBody are buffered once.
+func bodyReplayer(req *http.Request) (func() error, error) {
 	if req.Body == nil || req.Body == http.NoBody {
-		return nil, nil
+		return func() error { return nil }, nil
 	}
-	b, err := io.ReadAll(req.Body)
-	req.Body.Close() //nolint:errcheck // replaced by replay
+
+	if req.GetBody != nil {
+		first := true
+		return func() error {
+			if first {
+				first = false
+				return nil
+			}
+			body, err := req.GetBody()
+			if err != nil {
+				return &httpx.NetworkError{Cause: err}
+			}
+			req.Body = body
+			return nil
+		}, nil
+	}
+
+	content, err := io.ReadAll(req.Body)
+	req.Body.Close() //nolint:errcheck // replaced by the replay below
 	if err != nil {
 		return nil, &httpx.NetworkError{Cause: err}
 	}
-	return b, nil
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(content)), nil
+	}
+	return func() error {
+		req.Body = io.NopCloser(bytes.NewReader(content))
+		req.ContentLength = int64(len(content))
+		return nil
+	}, nil
 }
 
 // backoff returns the exponential delay before attempt n (1-based), capped.
